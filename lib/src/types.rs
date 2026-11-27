@@ -26,11 +26,11 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Blockchain {
-    pub utxos: HashMap<Hash, TransactionOutput>,
-    pub target: U256,
-    pub blocks: Vec<Block>,
+    utxos: HashMap<Hash, TransactionOutput>,
+    target: U256,
+    blocks: Vec<Block>,
     #[serde(default, skip_serializing)]
-    pub mempool: Vec<(DateTime<Utc>, Transaction)>,
+    mempool: Vec<(DateTime<Utc>, Transaction)>,
 }
 
 impl Blockchain {
@@ -41,6 +41,18 @@ impl Blockchain {
             target: crate::MIN_TARGET,
             mempool: vec![],
         }
+    }
+
+    pub fn utxos(&self) -> &HashMap<Hash, TransactionOutput> {
+        &self.utxos
+    }
+
+    pub fn target(&self) -> U256 {
+        self.target
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = &Block> {
+        self.blocks.iter()
     }
 
     pub fn block_height(&self) -> u64 {
@@ -396,6 +408,37 @@ impl BlockHeader {
 
     pub fn hash(&self) -> Hash {
         Hash::hash(self)
+    }
+
+    pub fn mine(
+        &mut self,
+        steps: uszie,
+    ) -> bool {
+        // if the block already matches target, return early
+        if self
+            .hash()
+            .matches_target(self.target)
+        {
+            return true;
+        }
+
+        for _ in 0..steps {
+            if let Some(new_nonce) = self.nonce.checked_add(1) {
+                self.nonce = new_nonce;
+            } else {
+                self.nonce = 0;
+                self.timestamp = Utc::now();
+            }
+
+            if self
+                .hash()
+                .matches_target(self.target)
+            {
+                return true;
+            }
+        }
+
+        false
     }
 }
 
