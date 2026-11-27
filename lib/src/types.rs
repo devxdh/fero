@@ -55,6 +55,10 @@ impl Blockchain {
         self.blocks.iter()
     }
 
+    pub fn mempool(&self) -> &[(DateTime<Utc>, Transaction)] {
+        &self.mempool
+    }
+
     pub fn block_height(&self) -> u64 {
         self.blocks.len() as u64
     }
@@ -194,6 +198,89 @@ impl Blockchain {
         // if the new target is more than the minimum target,
         // set it to the minimum target
         self.target = min(new_target, crate::MIN_TARGET);
+    }
+
+    // add a transaction to mempool
+    pub fn add_to_mempool(
+        &mut self,
+        tx: Transaction,
+    ) -> Result<()> {
+        let mut known_inputs = HashSet::new();
+        for input in &tx.inputs {
+            if !self
+                .utxos
+                .contains_key(&input.prev_transaction_output_hash)
+            {
+                return Err(BtcError::InvalidTransaction);
+            }
+
+            if known_inputs.contains(&input.prev_transaction_output_hash) {
+                return Err(BtcError::InvalidTransaction);
+            }
+
+            known_inputs.insert(input.prev_transaction_output_hash);
+        }
+
+        for input in &tx.inputs {
+            for (_, mempool_tx) in &self.mempool {
+                for mempool_input in &mempool_tx.inputs {
+                    if mempool_input.prev_transaction_output_hash
+                        == input.prev_transaction_output_hash
+                    {
+                        return Err(BtcError::InvalidTransaction);
+                    }
+                }
+            }
+        }
+
+        let all_inputs: u64 = tx
+            .inputs
+            .iter()
+            .map(|input| {
+                self.utxos
+                    .get(&input.prev_transaction_output_hash)
+                    .expect("BUG: impossible")
+                    .value
+            })
+            .sum();
+
+        let all_outputs: u64 = tx
+            .outputs
+            .iter()
+            .map(|output| output.value)
+            .sum();
+
+        if all_inputs < all_outputs {
+            return Err(BtcError::InvalidTransaction);
+        }
+
+        // 4. Push with timestamp and sort ascending by miner fee
+        // (so popping from the end gives the highest-fee transactions)
+        self.mempool
+            .push((Utc::now(), tx));
+        self.mempool
+            .sort_by_key(|(_, tx)| {
+                let all_inputs: u64 = tx
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        self.utxos
+                            .get(&input.prev_transaction_output_hash)
+                            .expect("BUG: impossible")
+                            .value
+                    })
+                    .sum();
+
+                let all_outputs: u64 = tx
+                    .outputs
+                    .iter()
+                    .map(|output| output.value)
+                    .sum();
+
+                all_inputs - all_outputs
+            });
+
+        Ok(())
     }
 }
 
@@ -412,7 +499,7 @@ impl BlockHeader {
 
     pub fn mine(
         &mut self,
-        steps: uszie,
+        steps: usize,
     ) -> bool {
         // if the block already matches target, return early
         if self
