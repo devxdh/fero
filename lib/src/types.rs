@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Blockchain {
-    utxos: HashMap<Hash, TransactionOutput>,
+    utxos: HashMap<Hash, (bool, TransactionOutput)>,
     target: U256,
     blocks: Vec<Block>,
     #[serde(default, skip_serializing)]
@@ -43,7 +43,7 @@ impl Blockchain {
         }
     }
 
-    pub fn utxos(&self) -> &HashMap<Hash, TransactionOutput> {
+    pub fn utxos(&self) -> &HashMap<Hash, (bool, TransactionOutput)> {
         &self.utxos
     }
 
@@ -141,7 +141,7 @@ impl Blockchain {
 
                 for output in tx.outputs.iter() {
                     self.utxos
-                        .insert(output.hash(), output.clone());
+                        .insert(output.hash(), (false, output.clone()));
                 }
             }
         }
@@ -205,7 +205,10 @@ impl Blockchain {
         &mut self,
         tx: Transaction,
     ) -> Result<()> {
+        // validate transaction before insertion
+        // all inputs must match known UTXOS, and must be unique
         let mut known_inputs = HashSet::new();
+
         for input in &tx.inputs {
             if !self
                 .utxos
@@ -221,14 +224,50 @@ impl Blockchain {
             known_inputs.insert(input.prev_transaction_output_hash);
         }
 
+        // check if any of the utxos have pool mark set to true
+        // and if so, find the transaction that references them
+        // in mempool, remove it, and set all the utxos it references
+        // to false
         for input in &tx.inputs {
-            for (_, mempool_tx) in &self.mempool {
-                for mempool_input in &mempool_tx.inputs {
-                    if mempool_input.prev_transaction_output_hash
-                        == input.prev_transaction_output_hash
-                    {
-                        return Err(BtcError::InvalidTransaction);
+            if let Some((true, _)) = self
+                .utxos
+                .get(&input.prev_transaction_output_hash)
+            {
+                // find the transaction that references the UTXO
+                // we are trying to reference
+                let referencing_tx = self
+                    .mempool
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, ftx))| {
+                        ftx.inputs
+                            .iter()
+                            .any(|tx_input| {
+                                tx_input.prev_transaction_output_hash
+                                    == input.prev_transaction_output_hash
+                            })
+                    });
+
+                // if we have found one, unmark all of its UTXOs
+                if let Some((idx, _)) = referencing_tx {
+                    let (_, ref_tx) = self.mempool.remove(idx);
+
+                    for input in &ref_tx.inputs {
+                        // set all utxos from this transaction to false
+                        self.utxos
+                            .entry(input.prev_transaction_output_hash)
+                            .and_modify(|(marked, _)| {
+                                *marked = false;
+                            });
                     }
+                } else {
+                    // if, somehow, there is no matching transaction,
+                    // set this utxo to false
+                    self.utxos
+                        .entry(input.prev_transaction_output_hash)
+                        .and_modify(|(marked, _)| {
+                            *marked = false;
+                        });
                 }
             }
         }
@@ -240,6 +279,7 @@ impl Blockchain {
                 self.utxos
                     .get(&input.prev_transaction_output_hash)
                     .expect("BUG: impossible")
+                    .1
                     .value
             })
             .sum();
@@ -254,8 +294,15 @@ impl Blockchain {
             return Err(BtcError::InvalidTransaction);
         }
 
-        // 4. Push with timestamp and sort ascending by miner fee
-        // (so popping from the end gives the highest-fee transactions)
+        for input in &tx.inputs {
+            self.utxos
+                .entry(input.prev_transaction_output_hash)
+                .and_modify(|(marked, _)| {
+                    *marked = false;
+                });
+        }
+
+        // push transaction to mempool and sort ascending by miner fee
         self.mempool
             .push((Utc::now(), tx));
         self.mempool
@@ -267,6 +314,7 @@ impl Blockchain {
                         self.utxos
                             .get(&input.prev_transaction_output_hash)
                             .expect("BUG: impossible")
+                            .1
                             .value
                     })
                     .sum();
@@ -309,7 +357,7 @@ impl Block {
     pub fn verify_transactions(
         &self,
         predicted_block_height: u64,
-        utxos: &HashMap<Hash, TransactionOutput>,
+        utxos: &HashMap<Hash, (bool, TransactionOutput)>,
     ) -> Result<()> {
         let mut inputs: HashMap<Hash, TransactionOutput> = HashMap::new();
 
@@ -329,8 +377,9 @@ impl Block {
             let mut output_value = 0;
 
             for input in &tx.inputs {
-                let prev_output =
-                    utxos.get(&input.prev_transaction_output_hash);
+                let prev_output = utxos
+                    .get(&input.prev_transaction_output_hash)
+                    .map(|(_, output)| output);
 
                 if prev_output.is_none() {
                     return Err(BtcError::InvalidTransaction);
@@ -373,7 +422,7 @@ impl Block {
     fn verify_coinbase_transaction(
         &self,
         predicted_block_height: u64,
-        utxos: &HashMap<Hash, TransactionOutput>,
+        utxos: &HashMap<Hash, (bool, TransactionOutput)>,
     ) -> Result<()> {
         // coinbase tx is the first transaction in the block
         let coinbase_tx = &self.transactions[0];
@@ -405,7 +454,7 @@ impl Block {
 
     pub fn calculate_miner_fees(
         &self,
-        utxos: &HashMap<Hash, TransactionOutput>,
+        utxos: &HashMap<Hash, (bool, TransactionOutput)>,
     ) -> Result<u64> {
         let mut inputs: HashMap<Hash, TransactionOutput> = HashMap::new();
         let mut outputs: HashMap<Hash, TransactionOutput> = HashMap::new();
@@ -418,8 +467,9 @@ impl Block {
             for input in &tx.inputs {
                 // input do not contain the values of the outputs
                 // so we need to match inputs to outputs
-                let prev_output =
-                    utxos.get(&input.prev_transaction_output_hash);
+                let prev_output = utxos
+                    .get(&input.prev_transaction_output_hash)
+                    .map(|(_, output)| output);
                 if prev_output.is_none() {
                     return Err(BtcError::InvalidTransaction);
                 }
