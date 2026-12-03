@@ -1,26 +1,16 @@
 use crate::core::Core;
+use crate::util::sats_to_btc;
 use anyhow::Result;
-use cursive::Cursive;
-use cursive::event::{
-    Event,
-    Key,
+use colored::Colorize;
+use std::io::{
+    self,
+    Write,
 };
-use cursive::traits::*;
-use cursive::views::{
-    Button,
-    Dialog,
-    EditView,
-    LinearLayout,
-    Panel,
-    ResizedView,
-    TextContent,
-    TextView,
+use std::sync::Arc;
+use tokio::io::{
+    AsyncBufReadExt,
+    BufReader,
 };
-use std::sync::{
-    Arc,
-    Mutex,
-};
-use tracing::*;
 
 #[derive(Clone, Copy)]
 enum Unit {
@@ -28,219 +18,363 @@ enum Unit {
     Sats,
 }
 
-/// Convert an amount between BTC and Satoshi units.
-fn convert_amount(
-    amount: f64,
-    from: Unit,
-    to: Unit,
-) -> f64 {
-    match (from, to) {
-        (Unit::Btc, Unit::Sats) => amount * 100_000_000.0,
-        (Unit::Sats, Unit::Btc) => amount / 100_000_000.0,
-        _ => amount,
+fn parse_unit(s: &str) -> Option<Unit> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "btc" | "b" => Some(Unit::Btc),
+        "sats" | "sat" | "s" => Some(Unit::Sats),
+        _ => None,
     }
 }
 
-/// Initialize and run the user interface.
-pub fn run_ui(
-    core: Arc<Core>,
-    balance_content: TextContent,
+fn to_sats(
+    amount: f64,
+    unit: Unit,
+) -> u64 {
+    match unit {
+        Unit::Btc => (amount * 100_000_000.0).round() as u64,
+        Unit::Sats => amount.round() as u64,
+    }
+}
+
+fn print_banner(core: &Core) {
+    println!();
+    println!(
+        "{}",
+        "=========================================="
+            .bright_cyan()
+            .bold()
+    );
+    println!("{}", "          FERO BITCOIN WALLET".bright_cyan().bold());
+    println!(
+        "{}",
+        "=========================================="
+            .bright_cyan()
+            .bold()
+    );
+    println!(
+        "  {} {}",
+        "Node:".dimmed(),
+        core.config.default_node.bright_white()
+    );
+    println!(
+        "  {} {}",
+        "Keys loaded:".dimmed(),
+        core.config.my_keys.len().to_string().bright_white()
+    );
+    println!(
+        "  {} {}",
+        "Contacts:".dimmed(),
+        core.config.contacts.len().to_string().bright_white()
+    );
+    print_balance(core);
+    println!();
+    print_help();
+}
+
+fn print_balance(core: &Core) {
+    let sats = core.get_balance();
+    println!(
+        "  {} {} {}",
+        "Balance:".dimmed(),
+        sats_to_btc(sats).bright_green().bold(),
+        format!("({} sats)", sats).dimmed()
+    );
+}
+
+fn print_help() {
+    println!("{}", "Commands:".bright_yellow().bold());
+    println!(
+        "  {:<28} {}",
+        "balance (b)".bright_cyan(),
+        "Refresh UTXOs and show current balance"
+    );
+    println!(
+        "  {:<28} {}",
+        "send [name] [amt] [unit]".bright_cyan(),
+        "Send coins (e.g. 'send Bob 10' or 'send Bob 50000 sats')"
+    );
+    println!(
+        "  {:<28} {}",
+        "contacts (c)".bright_cyan(),
+        "List configured contacts"
+    );
+    println!(
+        "  {:<28} {}",
+        "keys (k)".bright_cyan(),
+        "List configured key files"
+    );
+    println!(
+        "  {:<28} {}",
+        "refresh (r)".bright_cyan(),
+        "Sync UTXOs from the node"
+    );
+    println!(
+        "  {:<28} {}",
+        "help (h)".bright_cyan(),
+        "Show this help message"
+    );
+    println!(
+        "  {:<28} {}",
+        "quit (q)".bright_cyan(),
+        "Exit the wallet"
+    );
+    println!();
+}
+
+fn print_contacts(core: &Core) {
+    if core.config.contacts.is_empty() {
+        println!("{}", "No contacts configured in wallet_config.toml.".yellow());
+        return;
+    }
+    println!("{}", "Contacts:".bright_yellow().bold());
+    for (idx, contact) in core.config.contacts.iter().enumerate() {
+        println!(
+            "  {}. {} {}",
+            (idx + 1).to_string().bright_cyan(),
+            contact.name.bright_white().bold(),
+            format!("({})", contact.key.display()).dimmed()
+        );
+    }
+}
+
+fn print_keys(core: &Core) {
+    if core.config.my_keys.is_empty() {
+        println!("{}", "No keys configured in wallet_config.toml.".yellow());
+        return;
+    }
+    println!("{}", "Your Keys:".bright_yellow().bold());
+    for (idx, key) in core.config.my_keys.iter().enumerate() {
+        println!(
+            "  {}. {} {}",
+            (idx + 1).to_string().bright_cyan(),
+            key.public.display().to_string().bright_white(),
+            format!("(priv: {})", key.private.display()).dimmed()
+        );
+    }
+}
+
+fn resolve_recipient<'a>(
+    core: &'a Core,
+    input: &str,
+) -> Option<&'a str> {
+    if let Ok(index) = input.parse::<usize>()
+        && index >= 1
+        && index <= core.config.contacts.len()
+    {
+        return Some(core.config.contacts[index - 1].name.as_str());
+    }
+    core.config
+        .contacts
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(input))
+        .map(|c| c.name.as_str())
+}
+
+async fn read_prompt(
+    reader: &mut BufReader<tokio::io::Stdin>,
+    prompt: &str,
+) -> Result<Option<String>> {
+    print!("{}", prompt);
+    io::stdout().flush()?;
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_string()))
+}
+
+async fn handle_send(
+    core: &Core,
+    args: &[&str],
+    reader: &mut BufReader<tokio::io::Stdin>,
 ) -> Result<()> {
-    info!("Initializing UI");
-    let mut siv = cursive::default();
-    setup_siv(&mut siv, core.clone(), balance_content);
-    info!("Starting UI event loop");
-    siv.run();
-    info!("UI event loop ended");
+    if let Err(e) = core.fetch_utxos().await {
+        println!(
+            "{} {}",
+            "Warning: could not refresh UTXOs before sending:".yellow(),
+            e
+        );
+    }
+
+    let recipient_input = if let Some(arg) = args.first() {
+        (*arg).to_string()
+    } else {
+        print_contacts(core);
+        let Some(input) = read_prompt(
+            reader,
+            &format!("{} ", "Recipient (name or #):".bright_cyan()),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if input.is_empty() {
+            println!("{}", "Cancelled.".yellow());
+            return Ok(());
+        }
+        input
+    };
+
+    let Some(recipient) = resolve_recipient(core, &recipient_input) else {
+        println!(
+            "{} '{}'. Use '{}' to see valid names.",
+            "✗ Unknown recipient".bright_red().bold(),
+            recipient_input,
+            "contacts".bright_cyan()
+        );
+        return Ok(());
+    };
+
+    let amount_str = if let Some(arg) = args.get(1) {
+        (*arg).to_string()
+    } else {
+        let Some(input) =
+            read_prompt(reader, &format!("{} ", "Amount:".bright_cyan())).await?
+        else {
+            return Ok(());
+        };
+        input
+    };
+
+    let Ok(amount) = amount_str.parse::<f64>() else {
+        println!(
+            "{} '{}'",
+            "✗ Invalid amount:".bright_red().bold(),
+            amount_str
+        );
+        return Ok(());
+    };
+    if amount <= 0.0 {
+        println!("{}", "✗ Amount must be greater than 0.".bright_red().bold());
+        return Ok(());
+    }
+
+    let unit = if let Some(arg) = args.get(2) {
+        match parse_unit(arg) {
+            Some(u) => u,
+            None => {
+                println!(
+                    "{} '{}' (use 'btc' or 'sats')",
+                    "✗ Invalid unit:".bright_red().bold(),
+                    arg
+                );
+                return Ok(());
+            }
+        }
+    } else if args.len() >= 2 {
+        Unit::Btc
+    } else {
+        let Some(unit_input) = read_prompt(
+            reader,
+            &format!("{} ", "Unit [btc/sats] (default btc):".bright_cyan()),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        match parse_unit(&unit_input) {
+            Some(u) => u,
+            None => {
+                println!(
+                    "{} '{}' (use 'btc' or 'sats')",
+                    "✗ Invalid unit:".bright_red().bold(),
+                    unit_input
+                );
+                return Ok(());
+            }
+        }
+    };
+
+    let amount_sats = to_sats(amount, unit);
+    println!(
+        "{} {} {} {}...",
+        "-> Sending".bright_yellow(),
+        sats_to_btc(amount_sats).bright_green().bold(),
+        format!("({} sats)", amount_sats).dimmed(),
+        format!("to {}", recipient).bright_white()
+    );
+
+    match core.send_transaction_async(recipient, amount_sats) {
+        Ok(()) => {
+            println!(
+                "{}",
+                "✓ Transaction created and submitted to node!"
+                    .bright_green()
+                    .bold()
+            );
+        }
+        Err(e) => {
+            println!("{} {}", "✗ Failed to send transaction:".bright_red().bold(), e);
+        }
+    }
     Ok(())
 }
 
-/// Set up the Cursive interface with all necessary components and callbacks.
-fn setup_siv(
-    siv: &mut Cursive,
-    core: Arc<Core>,
-    balance_content: TextContent,
-) {
-    siv.set_autorefresh(true);
-    siv.set_fps(30);
-    siv.set_window_title("BTC wallet".to_string());
-    siv.add_global_callback('q', |s| {
-        info!("Quit command received");
-        s.quit()
-    });
-    setup_menubar(siv, core.clone());
-    setup_layout(siv, core, balance_content);
-    siv.add_global_callback(Event::Key(Key::Esc), |siv| siv.select_menubar());
-    siv.select_menubar();
-}
-
-/// Set up the menu bar with "Send" and "Quit" options.
-fn setup_menubar(
-    siv: &mut Cursive,
-    core: Arc<Core>,
-) {
-    siv.menubar()
-        .add_leaf("Send", move |s| show_send_transaction(s, core.clone()))
-        .add_leaf("Quit", |s| s.quit());
-    siv.set_autohide_menu(false);
-}
-
-/// Set up the main layout of the application.
-fn setup_layout(
-    siv: &mut Cursive,
-    core: Arc<Core>,
-    balance_content: TextContent,
-) {
-    let instruction = TextView::new("Press Escape to select the top menu");
-    let balance_panel =
-        Panel::new(TextView::new_with_content(balance_content)).title("Balance");
-    let info_layout = create_info_layout(&core);
-    let layout = LinearLayout::vertical()
-        .child(instruction)
-        .child(balance_panel)
-        .child(info_layout);
-    siv.add_layer(layout);
-}
-
-/// Create the information layout containing keys and contacts.
-fn create_info_layout(core: &Arc<Core>) -> LinearLayout {
-    let mut info_layout = LinearLayout::horizontal();
-    let keys_content = core
-        .config
-        .my_keys
-        .iter()
-        .map(|key| format!("{}", key.private.display()))
-        .collect::<Vec<String>>()
-        .join("\n");
-    info_layout.add_child(ResizedView::with_full_width(
-        Panel::new(TextView::new(keys_content)).title("Your keys"),
-    ));
-    let contacts_content = core
-        .config
-        .contacts
-        .iter()
-        .map(|contact| contact.name.clone())
-        .collect::<Vec<String>>()
-        .join("\n");
-    info_layout.add_child(ResizedView::with_full_width(
-        Panel::new(TextView::new(contacts_content)).title("Contacts"),
-    ));
-    info_layout
-}
-
-/// Display the send transaction dialog.
-fn show_send_transaction(
-    s: &mut Cursive,
-    core: Arc<Core>,
-) {
-    info!("Showing send transaction dialog");
-    let unit = Arc::new(Mutex::new(Unit::Btc));
-    s.add_layer(
-        Dialog::around(create_transaction_layout(unit.clone()))
-            .title("Send Transaction")
-            .button("Send", move |s| {
-                send_transaction(s, core.clone(), *unit.lock().unwrap())
-            })
-            .button("Cancel", |s| {
-                debug!("Transaction cancelled");
-                s.pop_layer();
-            }),
-    );
-}
-
-/// Create the layout for the transaction dialog.
-fn create_transaction_layout(unit: Arc<Mutex<Unit>>) -> LinearLayout {
-    LinearLayout::vertical()
-        .child(TextView::new("Recipient:"))
-        .child(EditView::new().with_name("recipient"))
-        .child(TextView::new("Amount:"))
-        .child(EditView::new().with_name("amount"))
-        .child(create_unit_layout(unit))
-}
-
-/// Create the layout for selecting the transaction unit (BTC or Sats).
-fn create_unit_layout(unit: Arc<Mutex<Unit>>) -> LinearLayout {
-    LinearLayout::horizontal()
-        .child(TextView::new("Unit: "))
-        .child(
-            TextView::new_with_content(TextContent::new("BTC"))
-                .with_name("unit_display"),
-        )
-        .child(Button::new("Switch", move |s| {
-            switch_unit(s, unit.clone())
-        }))
-}
-
-/// Switch the transaction unit between BTC and Sats.
-fn switch_unit(
-    s: &mut Cursive,
-    unit: Arc<Mutex<Unit>>,
-) {
-    let mut unit = unit.lock().unwrap();
-    *unit = match *unit {
-        Unit::Btc => Unit::Sats,
-        Unit::Sats => Unit::Btc,
-    };
-    s.call_on_name("unit_display", |view: &mut TextView| {
-        view.set_content(match *unit {
-            Unit::Btc => "BTC",
-            Unit::Sats => "Sats",
-        });
-    });
-}
-
-/// Process the send transaction request.
-fn send_transaction(
-    s: &mut Cursive,
-    core: Arc<Core>,
-    unit: Unit,
-) {
-    debug!("Send button pressed");
-    let recipient = s
-        .call_on_name("recipient", |view: &mut EditView| view.get_content())
-        .unwrap();
-    let amount: f64 = s
-        .call_on_name("amount", |view: &mut EditView| view.get_content())
-        .unwrap()
-        .parse()
-        .unwrap_or(0.0);
-    let amount_sats = convert_amount(amount, unit, Unit::Sats) as u64;
-    info!(
-        "Attempting to send transaction to {} for {} satoshis",
-        recipient, amount_sats
-    );
-    match core.send_transaction_async(recipient.as_str(), amount_sats) {
-        Ok(_) => show_success_dialog(s),
-        Err(e) => show_error_dialog(s, e),
+/// Initialize and run the colored interactive text-based wallet interface.
+pub async fn run_ui(core: Arc<Core>) -> Result<()> {
+    if let Err(e) = core.fetch_utxos().await {
+        println!(
+            "{} {}",
+            "Warning: initial UTXO sync failed:".yellow(),
+            e
+        );
     }
-}
 
-/// Display a success dialog after a successful transaction.
-fn show_success_dialog(s: &mut Cursive) {
-    info!("Transaction sent successfully");
-    s.add_layer(
-        Dialog::text("Transaction sent successfully")
-            .title("Success")
-            .button("OK", |s| {
-                debug!("Closing success dialog");
-                s.pop_layer();
-                s.pop_layer();
-            }),
-    );
-}
+    print_banner(&core);
 
-/// Display an error dialog when a transaction fails.
-fn show_error_dialog(
-    s: &mut Cursive,
-    error: impl std::fmt::Display,
-) {
-    error!("Failed to send transaction: {}", error);
-    s.add_layer(
-        Dialog::text(format!("Failed to send transaction: {}", error))
-            .title("Error")
-            .button("OK", |s| {
-                debug!("Closing error dialog");
-                s.pop_layer();
-            }),
-    );
+    let mut reader = BufReader::new(tokio::io::stdin());
+    loop {
+        let Some(line) = read_prompt(
+            &mut reader,
+            &format!("{} ", "wallet>".bright_cyan().bold()),
+        )
+        .await?
+        else {
+            break;
+        };
+
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+
+        match parts[0].to_ascii_lowercase().as_str() {
+            "balance" | "b" => {
+                if let Err(e) = core.fetch_utxos().await {
+                    println!("{} {}", "✗ Refresh failed:".bright_red().bold(), e);
+                }
+                print_balance(&core);
+            }
+            "refresh" | "r" => match core.fetch_utxos().await {
+                Ok(()) => {
+                    println!("{}", "✓ UTXOs synced from node.".bright_green());
+                    print_balance(&core);
+                }
+                Err(e) => {
+                    println!("{} {}", "✗ Refresh failed:".bright_red().bold(), e);
+                }
+            },
+            "send" | "s" => {
+                handle_send(&core, &parts[1..], &mut reader).await?;
+            }
+            "contacts" | "c" => print_contacts(&core),
+            "keys" | "k" => print_keys(&core),
+            "help" | "h" | "?" => print_help(),
+            "quit" | "exit" | "q" => {
+                println!("{}", "Goodbye!".bright_cyan());
+                break;
+            }
+            other => {
+                println!(
+                    "{} '{}'. Type '{}' for commands.",
+                    "Unknown command:".red(),
+                    other,
+                    "help".bright_cyan()
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
