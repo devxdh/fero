@@ -71,6 +71,12 @@ impl Blockchain {
         self.blocks.len() as u64
     }
 
+    pub fn calculate_block_reward(&self) -> u64 {
+        let block_height = self.block_height();
+        let halvings = block_height / crate::HALVING_INTERVAL;
+        (crate::INITIAL_REWARD * 10u64.pow(8)) >> halvings
+    }
+
     // try to add a new block to the blockchain
     // return an error if it is not valid to insert this
     // block to the blockchain
