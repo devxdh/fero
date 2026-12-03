@@ -26,7 +26,7 @@ struct Args {
     #[argh(option, default = "9000")]
     /// port number
     port: u16,
-    #[argh(option, default = "String::from(\"./blockchain.cbor\")")]
+    #[argh(option, default = "String::from(\"./data/blockchain.cbor\")")]
     /// blockchain file location
     blockchain_file: String,
     #[argh(positional)]

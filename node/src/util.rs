@@ -129,6 +129,11 @@ pub async fn save(name: String) {
     loop {
         interval.tick().await;
         println!("saving blockchain to drive...");
+        if let Some(parent) = std::path::Path::new(&name).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let blockchain = crate::BLOCKCHAIN.read().await;
         blockchain.save_to_file(name.clone()).unwrap();
     }
