@@ -3,6 +3,7 @@ use clap::{
     Parser,
     Subcommand,
 };
+use cursive::views::TextContent;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{
@@ -18,10 +19,12 @@ mod util;
 use core::Core;
 use tasks::{
     handle_transactions,
+    ui_task,
+    update_balance,
     update_utxos,
 };
-use ui::run_ui;
 use util::{
+    big_mode_btc,
     generate_dummy_config,
     setup_panic_hook,
     setup_tracing,
@@ -32,7 +35,7 @@ use util::{
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
-    #[arg(short, long, value_name = "FILE", default_value_os_t = PathBuf::from("data/wallet_config.toml"))]
+    #[arg(short, long, value_name = "FILE", default_value_os_t = PathBuf::from("wallet_config.toml"))]
     config: PathBuf,
     #[arg(short, long, value_name = "ADDRESS")]
     node: Option<String>,
@@ -41,7 +44,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     GenerateConfig {
-        #[arg(short, long, value_name = "FILE", default_value_os_t = PathBuf::from("data/wallet_config.toml"))]
+        #[arg(short, long, value_name = "FILE", default_value_os_t = PathBuf::from("wallet_config.toml"))]
         output: PathBuf,
     },
 }
@@ -72,14 +75,12 @@ async fn main() -> Result<()> {
     let core = Arc::new(core);
 
     info!("Starting background tasks");
+    let balance_content = TextContent::new(big_mode_btc(&core));
     tokio::select! {
-        res = run_ui(core.clone()) => {
-            if let Err(e) = res {
-                eprintln!("Wallet UI error: {e}");
-            }
-        }
+        _ = ui_task(core.clone(), balance_content.clone()).await => (),
         _ = update_utxos(core.clone()).await => (),
         _ = handle_transactions(tx_receiver.clone_async(), core.clone()).await => (),
+        _ = update_balance(core.clone(), balance_content).await => (),
     }
 
     info!("Application shutting down");
